@@ -18,6 +18,30 @@ import XCTest
 // key, a plane or a state is not what it should be, if the card is still up, or if no on-screen keyboard is up (with
 // a hardware keyboard connected, iOS shows none).
 
+/// Launches `app` and waits for it to run in the foreground with `field` on screen, up to 3 tries, terminating it
+/// between tries, each logged as a `launch try N` line with its time; false if no try brought it up (KEY-70). A
+/// `launch()` that itself fails (run 44842851212: "does not have a process ID") records a test failure that cannot be
+/// caught here; scripts/sim-keyboard.sh reruns such a pass once instead. These tries cover a launch that returns but
+/// leaves the app in the background or without its field.
+@MainActor
+func launchApp(_ app: XCUIApplication, field: XCUIElement) -> Bool {
+    for attempt in 1...3 {
+        say("launch try \(attempt) of the app")
+        app.launch()
+        let foreground = app.wait(for: .runningForeground, timeout: 30)
+        let shown = foreground && field.waitForExistence(timeout: 20)
+        say(
+            "launch try \(attempt): "
+                + (foreground ? "running in the foreground" : "not in the foreground (state \(app.state.rawValue))")
+                + (shown ? ", its field is up" : ", no field"))
+        if shown {
+            return true
+        }
+        app.terminate()
+    }
+    return false
+}
+
 /// The keyboard's accessibility tree, from one snapshot, as a flat list; empty when no keyboard is up.
 @MainActor
 func keyboardTree(_ app: XCUIApplication) throws -> [KeyboardItem] {
@@ -366,9 +390,8 @@ final class AppleKeyboardCapturesUITests: XCTestCase {
         say("apple captures began, \(appearance)")
         let app = XCUIApplication()
         app.launchArguments = ["-SpeakboardPlainField"]
-        app.launch()
         let field = app.textFields["TryField"]
-        XCTAssertTrue(field.waitForExistence(timeout: 20), "the app's field")
+        XCTAssertTrue(launchApp(app, field: field), "the app did not come up with its field in 3 launch tries")
         let window = app.windows.firstMatch.frame
         say("window \(window); field \(field.frame)")
 
