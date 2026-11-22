@@ -23,7 +23,13 @@
 # once in dark appearance, into apple-<appearance>.log,
 # apple-<appearance>.xcresult and apple-<appearance>/, then deletes that
 # simulator. If they fail, the typing proof below still runs, and the script
-# fails at its end. Each simulator's hardware keyboard is set to disconnected
+# fails at its end. After both appearances' captures, on the same simulator, in
+# light appearance, it runs the measurements of Apple's keyboard (KEY-71), the
+# UI test AppleKeyboardMeasurementsUITests alone, into measure-light.log and
+# measure-light.xcresult: where taps near the keys' edges land, and what the
+# number and symbol keys type, as speakboard-measure lines, which the step
+# prints again as a block at its end. If they fail, the rest still runs, and
+# the script fails at its end. Each simulator's hardware keyboard is set to disconnected
 # first (below, "The hardware keyboard"). On any failure the script ends with a
 # short summary of the UI test logs.
 # With <derived data>, it then runs the typing proof, the
@@ -97,7 +103,7 @@ hardware_keyboard_off() {
 summary() {
     local log
     echo "sim-keyboard: summary of the UI test logs, at most 25 lines each:"
-    for log in "$out"/apple-*.log "$out"/ui-*.log; do
+    for log in "$out"/apple-*.log "$out"/measure-*.log "$out"/ui-*.log; do
         [ -f "$log" ] || continue
         echo "== $log"
         grep -E 'error:|Test Case .*(passed|failed|skipped)|speakboard-ui:|speakboard-apple-capture ' "$log" \
@@ -113,6 +119,44 @@ mark() {
     last=$SECONDS
 }
 
+# The measurements of Apple's keyboard (KEY-71), every speakboard-measure line, as a block near the end of the step's
+# log, so a short tail of the job's log holds them.
+measurements() {
+    local log="$out/measure-light.log"
+    [ -f "$log" ] || return 0
+    echo "sim-keyboard: the measurements of Apple's keyboard (KEY-71), $(grep -c 'speakboard-measure ' "$log" || true) lines:"
+    grep -o 'speakboard-measure .*' "$log" | cut -c 1-600 || true
+    echo "sim-keyboard: end of the measurements of Apple's keyboard"
+}
+
+# apple_pass <name> <appearance> <test class> <switch variable> <marker>: runs that UI test alone on the capture
+# simulator, with <switch variable>=1, into $out/<name>.log and $out/<name>.xcresult, and sets status to xcodebuild's
+# exit code. Once only (KEY-70), when the log shows the app failing to launch (run 44842851212 on main: "Application
+# ... does not have a process ID" at app.launch()) and holds no <marker> line (so no capture was taken and no
+# measurement made), it says so and runs the pass again, keeping the first try as <name>-try1.log and .xcresult.
+apple_pass() {
+    local name=$1 appearance=$2 class=$3 switch=$4 marker=$5 try
+    for try in 1 2; do
+        status=0
+        env TEST_RUNNER_SPEAKBOARD_APPEARANCE="$appearance" "$switch=1" \
+            TEST_RUNNER_SPEAKBOARD_DEVICE_TYPE="$device_type" xcodebuild \
+            -project Speakboard.xcodeproj -scheme SpeakboardUITests -destination "id=$capture_udid" \
+            -derivedDataPath "$derived" -only-testing:"SpeakboardUITests/$class" \
+            -resultBundlePath "$out/$name.xcresult" test > "$out/$name.log" 2>&1 || status=$?
+        if [ "$status" -ne 0 ] && [ "$try" = 1 ] \
+            && grep -qE 'does not have a process ID|[Ff]ailed to launch' "$out/$name.log" \
+            && ! grep -q "$marker" "$out/$name.log"; then
+            echo "sim-keyboard: launch try 1 of $name failed at $(date '+%H:%M:%S'), before any $marker line:" \
+                "$(grep -E 'does not have a process ID|[Ff]ailed to launch' "$out/$name.log" | head -n 1 | cut -c 1-300)"
+            mv "$out/$name.log" "$out/$name-try1.log"
+            mv "$out/$name.xcresult" "$out/$name-try1.xcresult" 2> /dev/null || true
+            echo "sim-keyboard: launch try 2 of $name: running the pass again at $(date '+%H:%M:%S')"
+            continue
+        fi
+        return 0
+    done
+}
+
 capture_udid=""
 udid=""
 cleanup() {
@@ -124,6 +168,7 @@ cleanup() {
     if [ "$code" -ne 0 ]; then
         summary
     fi
+    measurements
     echo "sim-keyboard: where the time went:$times total ${SECONDS}s"
 }
 trap cleanup EXIT
@@ -135,6 +180,7 @@ trap cleanup EXIT
 # They run only when SPEAKBOARD_CAPTURES is true, or unset (by hand); the workflow sets it from
 # scripts/captures-needed.sh, with the reason in SPEAKBOARD_CAPTURES_WHY.
 apple_status=0
+measure_status=0
 captures=no
 if [ -n "$derived" ] && [ "${SPEAKBOARD_CAPTURES:-true}" = true ]; then
     captures=yes
@@ -162,12 +208,8 @@ if [ "$captures" = yes ]; then
     for appearance in light dark; do
         xcrun simctl ui "$capture_udid" appearance "$appearance"
         echo "sim-keyboard: Apple's keyboard in $appearance appearance: xcodebuild starts at $(date '+%H:%M:%S')"
-        status=0
-        TEST_RUNNER_SPEAKBOARD_APPEARANCE="$appearance" TEST_RUNNER_SPEAKBOARD_APPLE_CAPTURES=1 \
-            TEST_RUNNER_SPEAKBOARD_DEVICE_TYPE="$device_type" xcodebuild \
-            -project Speakboard.xcodeproj -scheme SpeakboardUITests -destination "id=$capture_udid" \
-            -derivedDataPath "$derived" -only-testing:SpeakboardUITests/AppleKeyboardCapturesUITests \
-            -resultBundlePath "$out/apple-$appearance.xcresult" test > "$out/apple-$appearance.log" 2>&1 || status=$?
+        apple_pass "apple-$appearance" "$appearance" AppleKeyboardCapturesUITests \
+            TEST_RUNNER_SPEAKBOARD_APPLE_CAPTURES 'speakboard-apple-capture '
         echo "sim-keyboard: Apple's keyboard in $appearance appearance: xcodebuild ended at $(date '+%H:%M:%S')"
         mark "captures $appearance"
         grep -E 'speakboard-ui:|speakboard-apple-capture |error:|Test Case .*(started|passed|failed|skipped)|TEST (SUCCEEDED|FAILED)' \
@@ -180,6 +222,21 @@ if [ "$captures" = yes ]; then
             apple_status=1
         fi
     done
+    # The measurements (KEY-71), after all ten captures, so a failed measurement cannot cost a capture.
+    xcrun simctl ui "$capture_udid" appearance light
+    echo "sim-keyboard: measurements of Apple's keyboard in light appearance: xcodebuild starts at $(date '+%H:%M:%S')"
+    apple_pass measure-light light AppleKeyboardMeasurementsUITests TEST_RUNNER_SPEAKBOARD_APPLE_MEASUREMENTS \
+        'speakboard-measure '
+    echo "sim-keyboard: measurements of Apple's keyboard in light appearance: xcodebuild ended at $(date '+%H:%M:%S')"
+    mark "measurements light"
+    # Their speakboard-measure lines are printed once, as a block at the step's end.
+    grep -E 'speakboard-ui:|error:|Test Case .*(started|passed|failed|skipped)|TEST (SUCCEEDED|FAILED)' \
+        "$out/measure-light.log" | cut -c 1-3000 || true
+    if [ "$status" -ne 0 ] || grep -q 'Test Case .*skipped' "$out/measure-light.log"; then
+        echo "sim-keyboard: FAIL: the measurements of Apple's keyboard failed (see $out/measure-light.log);" \
+            "the typing proof still runs" >&2
+        measure_status=1
+    fi
     xcrun simctl shutdown "$capture_udid" > /dev/null 2>&1 || true
     xcrun simctl delete "$capture_udid" > /dev/null 2>&1 || true
     capture_udid=""
@@ -345,7 +402,11 @@ if [ -n "$derived" ]; then
         echo "sim-keyboard: FAIL: the captures of Apple's keyboard failed (see the FAIL lines above)" >&2
         exit 1
     fi
+    if [ "$measure_status" -ne 0 ]; then
+        echo "sim-keyboard: FAIL: the measurements of Apple's keyboard failed (see the FAIL line above)" >&2
+        exit 1
+    fi
     if [ "$captures" = yes ]; then
-        echo "sim-keyboard: OK: the captures of Apple's keyboard, in light and dark appearance"
+        echo "sim-keyboard: OK: the captures of Apple's keyboard, in light and dark appearance, and the measurements"
     fi
 fi
