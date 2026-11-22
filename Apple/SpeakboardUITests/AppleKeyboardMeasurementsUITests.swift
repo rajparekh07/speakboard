@@ -22,7 +22,7 @@ import XCTest
 // pixels inside the key's frame, the face is the span of pixels within 8 of the line's most common colour. The test
 // logs the frame and the face it found; if the screenshot gives no plausible face, it logs that and uses the frame.
 //
-// How a tap is read: the field holds one letter ("A", typed in the empty field) before each tap of 1 to 3, so
+// How a tap is read: the field holds one letter ("A" or "a", typed in the empty field) before each tap of 1 to 3, so
 // autocorrection has nothing to correct and two spaces are never in a row (a typed space is deleted before the next
 // tap, so the double-space full stop cannot happen). After a tap the test waits up to `bound` seconds for the field
 // or the plane to change; no change by then is "nothing". It then deletes what was typed and returns to the letters
@@ -207,12 +207,21 @@ final class AppleKeyboardMeasurer {
     var numbers: [KeyboardItem] = []
     var symbols: [KeyboardItem] = []
     var pixels: ScreenPixels?
-    /// What the field holds before each tap of measurements 1 to 3: one letter, typed in the empty field.
-    var base = ""
+    /// What the field holds before each tap of measurements 1 to 3: the one letter a tap on "a" types, in either case
+    /// (KEY-71's first run: in an empty field Apple's keyboard capitalises it, "A", except straight after a return from
+    /// another plane, "a"). Compared without case, by `holds`.
+    let base = "a"
+    /// The setup went through.
+    var ready = false
 
     init(budget: TimeInterval) {
         field = app.textFields["TryField"]
         deadline = Date().addingTimeInterval(budget)
+    }
+
+    /// Whether the field's text `now` is `target`, ignoring letter case.
+    func holds(_ now: String, _ target: String) -> Bool {
+        now.lowercased() == target.lowercased()
     }
 
     func record(_ line: String) {
@@ -223,8 +232,9 @@ final class AppleKeyboardMeasurer {
 
     func launch() throws {
         app.launchArguments = ["-SpeakboardPlainField"]
-        app.launch()
-        guard field.waitForExistence(timeout: 20) else { throw MeasureError("the app's field did not come up") }
+        guard launchApp(app, field: field) else {
+            throw MeasureError("the app did not come up with its field in 3 launch tries")
+        }
         for _ in 0..<20 {
             if plane() == "letters" {
                 return
@@ -350,14 +360,14 @@ final class AppleKeyboardMeasurer {
     /// Makes the field hold `target`, "" or `base`, by deletes and a tap on "a" in the letters plane.
     func setField(_ target: String) throws {
         var now = text()
-        if now == target {
+        if holds(now, target) {
             return
         }
         if !now.isEmpty {
             guard now.count <= 8 else {
                 throw MeasureError("the field holds \(now.debugDescription), too much to delete")
             }
-            if !target.isEmpty && now.hasPrefix(target) {
+            if !target.isEmpty && now.count > target.count && holds(String(now.prefix(target.count)), target) {
                 try delete(now.count - target.count)
             } else {
                 try delete(now.count)
@@ -370,8 +380,8 @@ final class AppleKeyboardMeasurer {
             try tap(centre(a))
             now = waitForChange(text: "", plane: "letters").text
         }
-        guard now == target else {
-            throw MeasureError("the field reads \(now.debugDescription), not \(target.debugDescription)")
+        guard holds(now, target) else {
+            throw MeasureError("the field reads \(now.debugDescription), not \(target.debugDescription) in either case")
         }
     }
 
@@ -394,13 +404,14 @@ final class AppleKeyboardMeasurer {
 
     /// Taps `point` with the field holding `base` in the letters plane, and reads what it did.
     func tapAndRead(_ point: CGPoint) throws -> TapOutcome {
-        if text() != base || plane() != "letters" {
+        if !holds(text(), base) || plane() != "letters" {
             try recover("the field reads \(text().debugDescription) in the \(plane()) plane before a tap", field: base)
         }
+        let before = text()
         try tap(point)
-        let after = waitForChange(text: base, plane: "letters")
+        let after = waitForChange(text: before, plane: "letters")
         var opened: [String] = []
-        if after.text == base && after.plane == "letters" {
+        if after.text == before && after.plane == "letters" {
             let alerts = alertTexts()
             if !alerts.isEmpty {
                 opened.append("an alert \(alerts)")
@@ -410,7 +421,7 @@ final class AppleKeyboardMeasurer {
         if after.plane == "other" || after.plane == "none" {
             opened.append(after.plane == "none" ? "no keyboard" : "a keyboard with no letter, digit or symbol keys")
         }
-        let typed = after.text.hasPrefix(base) ? String(after.text.dropFirst(base.count)) : after.text
+        let typed = after.text.hasPrefix(before) ? String(after.text.dropFirst(before.count)) : after.text
         return TapOutcome(typed: typed, plane: after.plane, opened: opened.joined(separator: ", "))
     }
 
@@ -424,7 +435,7 @@ final class AppleKeyboardMeasurer {
             try recover("a tap opened \(outcome.kind)", field: base)
             back = " back=\(plane())"
         }
-        if text() != base {
+        if !holds(text(), base) {
             try setField(base)
         }
         return back
@@ -525,9 +536,10 @@ final class AppleKeyboardMeasurer {
         try setField("")
         let a = try key(letters, "the key a") { $0.type == .key && $0.label.lowercased() == "a" }
         try tap(centre(a))
-        base = waitForChange(text: "", plane: "letters").text
-        say("measurements: the field's state before each tap of 1 to 3: \(base.debugDescription)")
-        guard base.count == 1 else { throw MeasureError("a tap on a typed \(base.debugDescription)") }
+        let typed = waitForChange(text: "", plane: "letters").text
+        say("measurements: a tap on a in the empty field typed \(typed.debugDescription)")
+        guard holds(typed, base) else { throw MeasureError("a tap on a typed \(typed.debugDescription)") }
+        ready = true
     }
 
     // MARK: 1. Under the bottom row
@@ -769,9 +781,10 @@ final class AppleKeyboardMeasurer {
             let item = try key(numbers, "the \(label) key") { $0.type == .key && $0.label == label }
             try setField("")
             try setField(base)
-            let result = try typeKey(item, in: "numbers", after: base)
+            let before = text()
+            let result = try typeKey(item, in: "numbers", after: before)
             record(
-                "key-after-letter plane=numbers label=\(label.debugDescription) before=\(base.debugDescription)"
+                "key-after-letter plane=numbers label=\(label.debugDescription) before=\(before.debugDescription)"
                     + " typed=\(result.typed.debugDescription) \(codePoints(result.typed)) after=\(result.plane)")
             try delete(result.typed.count)
             try goTo("letters")
@@ -834,7 +847,7 @@ final class AppleKeyboardMeasurer {
     func run() {
         let start = Date()
         attempt("setup") { try setUp() }
-        guard !base.isEmpty else {
+        guard ready else {
             record("done: the setup failed, so nothing was measured")
             return
         }
